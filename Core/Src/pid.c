@@ -1,5 +1,7 @@
 /* ============ pid.c ============ */
 #include "pid.h"
+#include <math.h>
+#define PID_DB  0.05f      /* 误差死区：±0.05 rps 内不再积分 */
 
 void PID_Init(PID_t *p, float kp, float ki, float kd, float out_min, float out_max)
 {
@@ -40,9 +42,12 @@ float PID_Calc(PID_t *p, float set, float fdb, float dt)
 
     /* ② 积分：输出已饱和且误差还在往饱和方向推时不累积（抗积分饱和） */
     if (p->ki > 0.001f) {
-        if (!((p->out >= p->out_max && p->err > 0.0f) ||
-              (p->out <= p->out_min && p->err < 0.0f))) {
-            p->integral += p->err * dt;
+        /* 误差在死区内说明已经"够准了"，只是量化噪声，别让积分跟着乱跑 */
+        if (fabsf(p->err) > PID_DB) {
+            if (!((p->out >= p->out_max && p->err > 0.0f) ||
+                  (p->out <= p->out_min && p->err < 0.0f))) {
+                p->integral += p->err * dt;
+            }
         }
         if (p->integral >  p->i_max) p->integral =  p->i_max;
         if (p->integral < -p->i_max) p->integral = -p->i_max;

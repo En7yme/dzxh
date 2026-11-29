@@ -29,13 +29,15 @@
 #include "oled.h"
 #include "string.h"
 #include "math.h"
+#include "pid.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 typedef enum {
     PAGE_SET = 0,   /* 模式二：按键调节转速 */
-    PAGE_MON,       /* 模式一：只监视 */
+    PAGE_MON,      /* 模式一：只监视 */
+    PAGE_PID,  
     PAGE_NUM
 } PageId;
 
@@ -55,9 +57,10 @@ typedef enum { MODE_MANUAL = 0, MODE_PID } CtrlMode;//PID
 #define KEY1_PIN   GPIO_PIN_12
 #define KEY2_PIN   GPIO_PIN_13
 #define KEY_GAP_MS 200      /* 消抖 + 长按连发间隔：越小连发越快 （没用了）*/
+#define SPEED_MAX  5.5f         /* 按键设定上限（12V 空载约 5.55 rps） */
+#define SPEED_STEP 0.5f         /* 每次按 0.5 rps */
 
 #define ENC_CPR        1320.0f      /* 11PPR × 4倍频 × 30减速比 */
-#define SPD_PERIOD_MS  50           /* 采样周期 */
 
 //PID=====================================
 #define ENC_CPR        1320.0f      /* 11PPR × 4倍频 × 减速比30 */
@@ -67,6 +70,10 @@ typedef enum { MODE_MANUAL = 0, MODE_PID } CtrlMode;//PID
 #define PID_KP         120.0f       /* 起步参数，后面调 */
 #define PID_KI         600.0f
 #define PID_KD         0.0f
+
+#define SPD_WIN  5                    /* 5 × 10ms = 50ms 窗口 */
+
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -79,17 +86,17 @@ typedef enum { MODE_MANUAL = 0, MODE_PID } CtrlMode;//PID
 /* USER CODE BEGIN PV */
 extern TIM_HandleTypeDef htim4;
 
-static int8_t  g_dir  = 0;
-static uint8_t g_duty = 0;
+static volatile int8_t  g_key_step = 0;
+static volatile uint8_t g_btn_flag = 0;
+static PageId            g_page    = PAGE_SET;
 
-static volatile int8_t g_key_step = 0;
-
-static volatile uint8_t g_btn_flag = 0;   /* 编码器按键：请求切页 */
-static PageId g_page = PAGE_SET;
-
-static float    g_rps      = 0.0f;  /* 低通滤波后的输出轴转速 */
-static uint16_t g_last_cnt = 0;
-static uint32_t g_last_ms  = 0;
+/* ---- PID 相关 ---- */
+static volatile CtrlMode g_mode   = MODE_MANUAL;
+static volatile float    g_speed  = 0.0f;   /* 实际转速 rps（TIM3 中断更新） */
+static volatile float    g_target = 0.0f;   /* PID 设定 rps */
+static volatile float    g_out    = 0.0f;   /* 输出 0~1000 千分比 */
+static uint16_t          g_duty   = 0;      /* 手动占空比 0~100 */
+static PID_t             g_pid;             
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -111,17 +118,8 @@ static void Motor_Init(void)
   HAL_GPIO_WritePin(STBY_PORT, STBY_PIN, GPIO_PIN_SET);          /* 退出待机 */
 }
 
-static void Motor_Set(int8_t dir, uint8_t duty)
+static void Motor_SetDir(int8_t dir)//方向设定
 {
-    if (duty > 100) duty = 100;
-    g_dir = dir; g_duty = duty;
-
-    if (duty == 0) {
-      HAL_GPIO_WritePin(AIN1_PORT, AIN1_PIN, GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(AIN2_PORT, AIN2_PIN, GPIO_PIN_RESET);
-      __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
-      return;
-    }
     if (dir > 0) {
         HAL_GPIO_WritePin(AIN1_PORT, AIN1_PIN, GPIO_PIN_SET);
         HAL_GPIO_WritePin(AIN2_PORT, AIN2_PIN, GPIO_PIN_RESET);
@@ -129,16 +127,21 @@ static void Motor_Set(int8_t dir, uint8_t duty)
         HAL_GPIO_WritePin(AIN1_PORT, AIN1_PIN, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(AIN2_PORT, AIN2_PIN, GPIO_PIN_SET);
     }
+}
+
+/* permille: 0~1000 ↔ 0~100.0% */
+static void Motor_WriteDuty(uint16_t permille)
+{
+    if (permille > 1000) permille = 1000;
     __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3,
-                          (uint32_t)duty * (htim4.Init.Period + 1) / 100);
-    
+                          (uint32_t)permille * (htim4.Init.Period + 1) / 1000);
 }
 //==============================屏幕绘制========================================================
 static void UI_Show(void)
 {
     char line[32];
     uint8_t w;
-    int32_t r100 = (int32_t)(fabsf(g_rps) * 100.0f + 0.5f);   /* 0.01 rps */
+    int32_t a100 = (int32_t)(fabsf(g_speed) * 100.0f + 0.5f);   /* 0.01 rps */
 
     OLED_NewFrame();
 
@@ -147,7 +150,7 @@ static void UI_Show(void)
 
     switch (g_page) {
     case PAGE_SET:
-        OLED_PrintASCIIString(0,  0, "SET SPEED", &afont12x6, OLED_COLOR_NORMAL);
+        OLED_PrintASCIIString(0,  0, "SET DUTY", &afont12x6, OLED_COLOR_NORMAL);
         sprintf(line, "SET :%3d%%", g_duty);
         OLED_PrintASCIIString(0, 16, line, &afont12x6, OLED_COLOR_NORMAL);
 
@@ -155,19 +158,40 @@ static void UI_Show(void)
         OLED_DrawRectangle(0, 32, 127, 12, OLED_COLOR_NORMAL);
         if (w >= 1) OLED_DrawFilledRectangle(2, 34, w, 8, OLED_COLOR_NORMAL);
 
-        sprintf(line, "SPEED %d.%02drps", (int)(r100 / 100), (int)(r100 % 100));
+        sprintf(line, "ACT %d.%02drps", (int)(a100 / 100), (int)(a100 % 100));
         OLED_PrintASCIIString(0, 50, line, &afont8x6, OLED_COLOR_NORMAL);
         break;
 
-    case PAGE_MON:
+     case PAGE_MON: {
+        int32_t a100 = (int32_t)(fabsf(g_speed) * 100.0f + 0.5f);
+        int32_t o10  = (int32_t)(g_out / 10.0f + 0.5f);
+
         OLED_PrintASCIIString(0,  0, "SPEED", &afont12x6, OLED_COLOR_NORMAL);
-        sprintf(line, "SPEED :%d.%02d rps", (int)(r100 / 100), (int)(r100 % 100));
+
+        /* 大字号：3.05 */
+        sprintf(line, "%d.%02d", (int)(a100 / 100), (int)(a100 % 100));
+        OLED_PrintASCIIString(0, 14, line, &afont24x12, OLED_COLOR_NORMAL);
+        /* 单位跟在后面 */
+        OLED_PrintASCIIString(4 * 12 + 2, 26, "rps", &afont8x6, OLED_COLOR_NORMAL);
+
+        sprintf(line, "DUTY:%3d%%", (int)o10);
+        OLED_PrintASCIIString(0, 44, line, &afont12x6, OLED_COLOR_NORMAL);
+        break;
+    }
+
+    case PAGE_PID: {                                   /* ★ 加花括号，允许声明局部变量 */
+        int32_t s100 = (int32_t)(fabsf(g_target) * 100.0f + 0.5f);
+        int32_t o10  = (int32_t)(g_out / 10.0f + 0.5f);
+
+        OLED_PrintASCIIString(0,  0, "PID RUN", &afont12x6, OLED_COLOR_NORMAL);
+        sprintf(line, "SET :%d.%02d rps", (int)(s100 / 100), (int)(s100 % 100));
         OLED_PrintASCIIString(0, 16, line, &afont12x6, OLED_COLOR_NORMAL);
-        sprintf(line, "DUTY:%3d%%", g_duty);
+        sprintf(line, "ACT :%d.%02d rps", (int)(a100 / 100), (int)(a100 % 100));
         OLED_PrintASCIIString(0, 32, line, &afont12x6, OLED_COLOR_NORMAL);
-        sprintf(line, "DIR :%s", g_rps >= 0.0f ? "FWD" : "REV");
+        sprintf(line, "DUTY :%3d%%", (int)o10);
         OLED_PrintASCIIString(0, 48, line, &afont8x6, OLED_COLOR_NORMAL);
         break;
+    }
 
     default: break;
     }
@@ -201,28 +225,62 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) //中断函数
     else if (GPIO_Pin == BTN_PIN)  { if (Debounce(&tb)) g_btn_flag = 1; }
 }
 
-//=========================测速=======================================================================
 
-/* 每 50ms 调用一次；返回 1 表示刚更新过 */
-static uint8_t Speed_Update(void)
+
+//===================PID控制============================================
+
+//1kHz中断里
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-    uint32_t now = HAL_GetTick();
-    uint32_t dt  = now - g_last_ms;
+    static uint16_t last_cnt  = 0;
+    static int32_t  acc       = 0;
+    static int32_t  buf[SPD_WIN] = {0};
+    static uint8_t  idx       = 0;
+    static uint8_t  div       = 0;
+    uint16_t cnt;
+    int32_t  sum = 0;
+    uint8_t  i;
 
-    if (dt < SPD_PERIOD_MS) return 0;
+    if (htim->Instance != TIM3) return;
 
-    uint16_t cnt = __HAL_TIM_GET_COUNTER(&htim2);
-    int16_t  d   = (int16_t)(cnt - g_last_cnt);
-    g_last_cnt = cnt;
-    g_last_ms  = now;
+    cnt = __HAL_TIM_GET_COUNTER(&htim2);
+    acc += (int16_t)(cnt - last_cnt);
+    last_cnt = cnt;
 
-    float rps = (float)d * 1000.0f / ((float)dt * ENC_CPR);
+    if (++div < CTRL_DIV) return;
+    div = 0;
 
-    /* 一阶低通：显示不抖。0.75/0.25 约 200ms 跟随，想更稳就调 0.85/0.15 */
-    g_rps = g_rps * 0.75f + rps * 0.25f;
-    return 1;
+    /* 每 10ms 推入一个样本，窗口保持最近 5 个 → 50ms 平均 */
+    idx = (uint8_t)((idx + 1) % SPD_WIN);
+    buf[idx] = acc;
+    acc = 0;
+
+    for (i = 0; i < SPD_WIN; i++) sum += buf[i];
+
+    /* 50ms 窗口：1 个计数 = 0.0152 rps，比原来细 5 倍 */
+    g_speed = (float)sum / (ENC_CPR * (CTRL_DT * SPD_WIN));
+
+    if (g_mode == MODE_PID) {
+        g_out = PID_Calc(&g_pid, g_target, g_speed, CTRL_DT);
+    } else {
+        g_out = (float)g_duty * 10.0f;
+    }
+    Motor_WriteDuty((uint16_t)(g_out + 0.5f));
 }
 
+static void Page_Enter(PageId p)
+{
+    if (p == PAGE_PID) {
+        g_target = g_speed;              /* 设定值从当前转速起步 */
+        PID_Preset(&g_pid, g_out);       /* 输出保持当前占空比，不跳变 */
+        g_mode = MODE_PID;
+    } else if (p == PAGE_SET) {
+        g_mode = MODE_MANUAL;
+        g_duty = (uint16_t)(g_out / 10.0f + 0.5f);   /* 把 PID 的输出接过手 */
+    }
+    g_page = p;
+    UI_Show();
+}
 /* USER CODE END 0 */
 
 /**
@@ -257,56 +315,59 @@ int main(void)
   MX_TIM4_Init();
   MX_I2C1_Init();
   MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
-  HAL_Delay(50);          /* 例程注释：MCU 比 OLED 上电快，必须等一下 */
+  HAL_Delay(50);          /* MCU 比 OLED 上电快，必须等一下 */
   OLED_Init();
   Motor_Init();
 
-  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);          
-  g_last_cnt = __HAL_TIM_GET_COUNTER(&htim2);
-  g_last_ms  = HAL_GetTick();
-
-  Motor_Set(+1, 50);        /* 上电：正转方向、占空比 50 */
+  PID_Init(&g_pid, PID_KP, PID_KI, PID_KD, 0.0f, 1000.0f);
+  Motor_SetDir(+1);
+  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
+  HAL_TIM_Base_Start_IT(&htim3);          /* 1kHz 时基 */
+  Motor_WriteDuty(0);
+  g_duty =0;
   UI_Show();
-  uint8_t ui_div = 0;
+  uint32_t t_ui = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+
   while (1)
   {
-    //测速
-    if (Speed_Update()) {                 /* 20Hz 采样 */
-        if (++ui_div >= 2) {              /* 10Hz 刷屏，省 I2C 带宽 */
-            ui_div = 0;
-            UI_Show();
-        }
-    }
-
-    /* 切页：编码器按键 */
-    if (g_btn_flag) {
-        g_btn_flag = 0;
-        g_page = (PageId)((g_page + 1) % PAGE_NUM);
+    /* ---------- 10Hz 刷屏（转速由 TIM3 中断持续更新） ---------- */
+    if (HAL_GetTick() - t_ui >= 100) {
+        t_ui = HAL_GetTick();
         UI_Show();
     }
 
-    /* 调转速：只在 SET 页生效 */
-    int8_t step = Key_GetDelta();
-    if (step != 0)
-    {
-        if (g_page == PAGE_SET) {
-            int16_t s = (int16_t)g_duty + step * 10;
-            if (s < 0)   s = 0;
-            if (s > 100) s = 100;
-            if ((uint8_t)s != g_duty) {
-                g_duty = (uint8_t)s;
-                Motor_Set(+1, g_duty);
-                UI_Show();
-            }
-        }
-        /* MON 页：按键取走但不响应，保证不会“攒着”到时乱跳 */
+    /* ---------- 编码器按键切页：走 Page_Enter，别直接改 g_page ---------- */
+    if (g_btn_flag) {
+        g_btn_flag = 0;
+        Page_Enter((PageId)((g_page + 1) % PAGE_NUM));
     }
+
+    /* ---------- KEY1/KEY2：两个平行分支 ---------- */
+    int8_t step = Key_GetDelta();
+    if (step != 0) {
+        if (g_page == PAGE_SET) {
+            int16_t d = (int16_t)g_duty + step * 10;
+            if (d < 0)   d = 0;
+            if (d > 100) d = 100;
+            g_duty = (uint16_t)d;
+            UI_Show();
+        } else if (g_page == PAGE_PID) {
+            float t = g_target + (float)step * SPEED_STEP;
+            if (t < 0.0f) t = 0.0f;
+            if (t > SPEED_MAX) t = SPEED_MAX;
+            g_target = t;
+            UI_Show();
+        }
+        /* MON 页：事件被取走但不响应，避免攒着 */
+    }
+
     HAL_Delay(10);
   
     /* USER CODE END WHILE */
